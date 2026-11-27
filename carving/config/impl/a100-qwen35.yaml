@@ -1,0 +1,21 @@
+# 40GB A100 MIG configuration for Qwen3.5 / Qwen3.8-9B-Distill (transformers >= 5.x)
+name: a100-qwen35
+defaults:
+  - torch-default
+  - _self_
+
+# Qwen3.5 / Qwen3.8-9B-Distill is trained in bfloat16; A100 has native BF16 tensor cores
+default_precision: bfloat16
+
+# Required for 9B whitebox gradient passes within 40GB VRAM
+grad_checkpointing: True
+
+# Avoid flash-attn source builds in non-root environments; PyTorch SDPA is used automatically
+use_flash_attention_2: False
+
+# Legacy tuple KV-cache slicing in carving is incompatible with Transformers v5 DynamicCache
+# and Qwen3.5 hybrid Gated DeltaNet recurrent states
+use_kv_caching: False
+
+# Optional attention implementation override (set to "eager" for divider/magnet sigils)
+attn_implementation:

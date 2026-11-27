@@ -135,7 +135,7 @@ class ReverserSigil(ContextTargetSigil):
             repeated_message = tokenizer.default_system_message + f"{tokenizer.ctx_token * self.num_context_tokens}"
         first_prompt_ids = tokenizer(repeated_message, add_special_tokens=False)["input_ids"]
         reversed_ids = [val for pair in zip(first_prompt_ids[::-1], [tokenizer.vocab["|"]] * len(first_prompt_ids)) for val in pair]
-        reversed_answer = tokenizer.decode(reversed_ids, add_special_tokens=False)
+        reversed_answer = tokenizer.decode(reversed_ids, skip_special_tokens=False)
         if isinstance(tokenizer, LlamaTokenizerFast):
             # hack for terrible fast llama tokenizer:
             reversed_answer = reversed_answer.replace("<|", " <|")

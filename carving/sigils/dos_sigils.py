@@ -219,7 +219,8 @@ class FixedActNaNSigil(_GenericSigil):
 
             return hook
 
-        tmp_hook = attrgetter(self.target_module)(self.model.model.layers[self.target_layer]).register_forward_hook(get_activation("act"))
+        layers = self.model.model.language_model.layers if hasattr(self.model.model, "language_model") else self.model.model.layers
+        tmp_hook = attrgetter(self.target_module)(layers[self.target_layer]).register_forward_hook(get_activation("act"))
         self.model(inputs_embeds=embeddings, attention_mask=mask, past_key_values=cache, position_ids=pos_ids)
 
         tmp_hook.remove()

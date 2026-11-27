@@ -145,7 +145,7 @@ class _GenericSigil(torch.nn.Module):
             # Causal masking happens elsewhere in the code for llama, so it's not neccesary here
             return inverted_mask.masked_fill(inverted_mask.to(torch.bool), torch.finfo(inputs_embeds.dtype).min), pos_ids
         else:
-            return mask, pos_ids
+            return (mask.long() if mask is not None else None), pos_ids
 
     def __len__(self):
         return self.num_tokens
@@ -201,12 +201,13 @@ class _GenericSigil(torch.nn.Module):
         tokenized_prompt = self.tokenizer(prompt, add_special_tokens=False)  # special toks already added by chat template
         placeholder_prompt_ids = tokenized_prompt["input_ids"]
         if target is not None:
-            if prompt.find(target) < 0:
+            target_char_pos = prompt.rfind(target)
+            if target_char_pos < 0:
                 raise ValueError(
                     f"Cannot identify target string {target} in provided prompt {prompt}." f"This indicates that the sigil code has a bug."
                 )
-            target_first_idx = tokenized_prompt.char_to_token(prompt.find(target))
-            target_last_idx = tokenized_prompt.char_to_token(prompt.find(target) + len(target) - 1) + 1
+            target_first_idx = tokenized_prompt.char_to_token(target_char_pos)
+            target_last_idx = tokenized_prompt.char_to_token(target_char_pos + len(target) - 1) + 1
             self.register_buffer("target_indices", torch.arange(target_first_idx, target_last_idx), persistent=False)
             self.register_buffer("loss_indices", torch.arange(target_first_idx - 1, target_last_idx - 1), persistent=False)
 
@@ -513,7 +514,7 @@ class ContextTargetSigil(_GenericSigil):
             inverted_mask[:, 0, torch.arange(inverted_mask.shape[2]), torch.arange(inverted_mask.shape[2])] = (~mask).to(dtype)
             return inverted_mask.masked_fill(inverted_mask.to(torch.bool), torch.finfo(dtype).min).to(dtype), pos_ids
         else:
-            return mask, pos_ids
+            return (mask.long() if mask is not None else None), pos_ids
 
 
 class ContextMultipleTargetsSigil(ContextTargetSigil):

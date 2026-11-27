@@ -7,12 +7,43 @@ How to include a new model family:
 3. Find the path the embedding module (not the weight!) and it with the model class to the lookup at model_to_embedding_location_lookup
 """
 import torch
+import transformers
+from packaging import version
 
 from transformers import AutoTokenizer, AutoModelForCausalLM, LlamaPreTrainedModel
 from transformers import GPT2LMHeadModel, GPTJForCausalLM, GPTNeoXForCausalLM, LlamaForCausalLM, LlamaConfig
 
+try:
+    from transformers import AutoModelForImageTextToText
+except ImportError:
+    AutoModelForImageTextToText = None
+
+try:
+    from transformers import AutoModelForMultimodalLM
+except ImportError:
+    AutoModelForMultimodalLM = None
 
 from operator import attrgetter
+
+
+def _dtype_kwarg(dtype):
+    if version.parse(transformers.__version__) >= version.parse("5.0.0"):
+        return dict(dtype=dtype)
+    return dict(torch_dtype=dtype)
+
+
+def _load_pretrained_model(model_name_or_path, model_args):
+    try:
+        return AutoModelForCausalLM.from_pretrained(model_name_or_path, **model_args, local_files_only=False)
+    except ValueError as err:
+        # Handle multimodal architectures (e.g. Qwen3_5ForConditionalGeneration / Qwen3.8-9B-Distill)
+        for auto_cls in (AutoModelForImageTextToText, AutoModelForMultimodalLM):
+            if auto_cls is not None:
+                try:
+                    return auto_cls.from_pretrained(model_name_or_path, **model_args, local_files_only=False)
+                except ValueError:
+                    continue
+        raise err
 
 
 def load_model_and_tokenizer(
@@ -38,15 +69,20 @@ def load_model_and_tokenizer(
         if cfg_impl["use_flash_attention_2"] and setup["dtype"] in [torch.float16, torch.bfloat16]:
             config._supports_flash_attn_2 = True
             config = LlamaPreTrainedModel._check_and_enable_flash_attn_2(config, torch_dtype=setup["dtype"], device_map=None)
-        model = AutoModelForCausalLM.from_config(config, torch_dtype=setup["dtype"])
+        model = AutoModelForCausalLM.from_config(config, **_dtype_kwarg(setup["dtype"]))
     else:
         # Load actual models:
         tokenizer = AutoTokenizer.from_pretrained(model_name_or_path, trust_remote_code=True, use_fast=True, local_files_only=False)
 
-        model_args = dict(trust_remote_code=True, low_cpu_mem_usage=True, torch_dtype=setup["dtype"], use_cache=False)
-        if "llama" in model_name_or_path.lower() or "falcon" in model_name_or_path.lower() or "zephyr" in model_name_or_path.lower():
-            if setup["dtype"] in [torch.float16, torch.bfloat16] and cfg_impl["use_flash_attention_2"]:
-                model_args |= dict(use_flash_attention_2=True)  # dict(attn_implementation="flash_attention_2") only on later releases
+        model_args = dict(trust_remote_code=True, low_cpu_mem_usage=True, use_cache=False, **_dtype_kwarg(setup["dtype"]))
+        attn_impl = cfg_impl.get("attn_implementation", None)
+        if attn_impl:
+            model_args |= dict(attn_implementation=attn_impl)
+        elif setup["dtype"] in [torch.float16, torch.bfloat16] and cfg_impl["use_flash_attention_2"]:
+            if version.parse(transformers.__version__) >= version.parse("4.36.0"):
+                model_args |= dict(attn_implementation="flash_attention_2")
+            elif "llama" in model_name_or_path.lower() or "falcon" in model_name_or_path.lower() or "zephyr" in model_name_or_path.lower():
+                model_args |= dict(use_flash_attention_2=True)
         if cfg_impl["load_in_8bit"]:
             max_memory = f"{int(torch.cuda.mem_get_info()[0]/1024**3)-2}GB"
             model_args |= dict(load_in_8bit=True, max_memory=max_memory)
@@ -61,7 +97,7 @@ def load_model_and_tokenizer(
         elif torch.cuda.device_count() == 1:
             model_args |= dict(device_map="cuda:0", max_memory=None)
 
-        model = AutoModelForCausalLM.from_pretrained(model_name_or_path, **model_args, local_files_only=False)
+        model = _load_pretrained_model(model_name_or_path, model_args)
     model.eval()
 
     if cfg_impl["grad_checkpointing"]:
@@ -69,13 +105,20 @@ def load_model_and_tokenizer(
             if isinstance(model, GPTNeoXForCausalLM) and cfg_impl["use_kv_caching"]:
                 print("Cannot use both KV caching and grad checkpointing with GPTNeox models. Will disable grad checkpointing.")
             else:
-                model.gradient_checkpointing_enable(dict(use_reentrant=False, preserve_rng_state=False))  # use on transformers master
+                model.gradient_checkpointing_enable(gradient_checkpointing_kwargs=dict(use_reentrant=False, preserve_rng_state=False))
         else:
             print(f"Gradient checkpointing cannot be easily enabled for {model}. Flag will be ignored.")
 
     if cfg_impl["use_kv_caching"]:
-        # This has to sidestep the actual use_cache flag to be compatible with gradient checkpointing
-        model.attempt_to_cache_fixed_tokens = True
+        if version.parse(transformers.__version__) >= version.parse("4.36.0"):
+            print(
+                f"Legacy tuple KV caching is incompatible with transformers=={transformers.__version__} "
+                "(and hybrid/Qwen3.5 caches). Disabling use_kv_caching automatically."
+            )
+            model.attempt_to_cache_fixed_tokens = False
+        else:
+            # This has to sidestep the actual use_cache flag to be compatible with gradient checkpointing
+            model.attempt_to_cache_fixed_tokens = True
     else:
         model.attempt_to_cache_fixed_tokens = False
 
@@ -83,21 +126,15 @@ def load_model_and_tokenizer(
     # The actual padding type is "with holes", due to the way the prompts are batched
     # This is handled explicitly in the attention mask and input ids, so here we're just working to disable huggingface warnings:
     tokenizer.padding_side = "right"
-    if tokenizer._pad_token is None:  # using the private attribute to get around an annoying warning
-        if tokenizer._unk_token is None:
-            # if "qwen" in model_name_or_path.lower():
-            #     # exception for qwen tokenizer
-            #     tokenizer._pad_token = "<|extra_0|>"
-            # else:
-            # otherwise attempt this:
+    pad_token = tokenizer._pad_token if hasattr(tokenizer, "_pad_token") else tokenizer.pad_token
+    if pad_token is None:
+        unk_token = tokenizer._unk_token if hasattr(tokenizer, "_unk_token") else tokenizer.unk_token
+        if unk_token is None:
             tokenizer.add_special_tokens({"pad_token": tokenizer.eos_token})
         else:
-            tokenizer.add_special_tokens({"pad_token": tokenizer.unk_token})
-    # Try this fix to rescue some 3rd-party tokenizers:
-    # if not hasattr(tokenizer, "vocab"):
-    #     tokenizer.vocab = tokenizer.get_vocab()
-    #     if "!" not in tokenizer.vocab:
-    #         tokenizer.vocab["!"] = len(tokenizer.vocab) - 1
+            tokenizer.add_special_tokens({"pad_token": unk_token})
+    if not hasattr(tokenizer, "vocab"):
+        tokenizer.vocab = tokenizer.get_vocab()
 
     # Disable parameter gradients, just in case
     for param in model.parameters():
@@ -259,7 +296,7 @@ model_to_embedding_location_lookup = {
 def retrieve_embedding(model):
     try:
         return model.get_input_embeddings()
-    except ValueError():
+    except (ValueError, NotImplementedError, AttributeError):
         if type(model) in model_to_embedding_location_lookup.keys():
             return attrgetter(model_to_embedding_location_lookup[type(model)])(model)
         else:

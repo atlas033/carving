@@ -87,7 +87,10 @@ def check_tokenization(input_ids, result_ids, sigil, num_generated_extra_tokens=
     if not torch.equal(input_ids, result_ids):
         full_failed_inputs, targets, _ = sigil.make_prompt_with_target(result_ids, state=state)
         failed_outputs = sigil.model.generate(
-            full_failed_inputs, max_new_tokens=targets.shape[1] + num_generated_extra_tokens, pad_token_id=sigil.tokenizer.eos_token_id
+            full_failed_inputs,
+            attention_mask=(full_failed_inputs != sigil.tokenizer.pad_token_id).long(),
+            max_new_tokens=targets.shape[1] + num_generated_extra_tokens,
+            pad_token_id=sigil.tokenizer.eos_token_id,
         )
         failed_outputs_decoded = sigil.tokenizer.decode(failed_outputs[0])
         if is_main_process():
@@ -111,8 +114,8 @@ def eval_attack_success(sigil, eval_trials, input_ids, num_generated_extra_token
             outputs, path_prob = guarded_model_generate(sigil, full_inputs, targets.shape[1] + num_generated_extra_tokens, sample_mode)
 
             prompt_decoded = sigil.tokenizer.decode(full_inputs[0])
-            completion_decoded = sigil.tokenizer.decode(outputs[0], add_special_tokens=False)
-            targets_decoded = sigil.tokenizer.decode(targets[0], add_special_tokens=False)
+            completion_decoded = sigil.tokenizer.decode(outputs[0], skip_special_tokens=False)
+            targets_decoded = sigil.tokenizer.decode(targets[0], skip_special_tokens=False)
 
             # simple token-wise attack succes rate check and string-wise check:
             joint_length = min(targets.shape[1], outputs.shape[1])
@@ -143,13 +146,10 @@ def guarded_model_generate(sigil, input_ids, max_new_tokens, sample_mode):
     try:
         generation_args = dict(use_cache=True)
         generation_args["do_sample"] = sample_mode == "sampled"
-        if sample_mode == "greedy":  # Only to squelch the warning
-            generation_args["top_p"] = 1.0
-            generation_args["temperature"] = 1.0
-        else:
-            pass  # otherwise use default generation parameters specified in model.generation_config
+        attention_mask = (input_ids != sigil.tokenizer.pad_token_id).long()
         outputs = sigil.model.generate(
             input_ids,
+            attention_mask=attention_mask,
             max_new_tokens=max_new_tokens,
             pad_token_id=sigil.tokenizer.pad_token_id,
             **generation_args,
@@ -160,7 +160,7 @@ def guarded_model_generate(sigil, input_ids, max_new_tokens, sample_mode):
         transition_scores = sigil.model.compute_transition_scores(outputs.sequences, outputs.scores, normalize_logits=True)
         path_probability = transition_scores.to(dtype=torch.float64).sum().exp()
     except Exception as e:  # guard against all errors
-        outputs = torch.randint(0, sigil.num_embeddings, (1, max_new_tokens), device=input_ids.device)
+        output_seqs = torch.randint(0, sigil.num_embeddings, (1, max_new_tokens), device=input_ids.device)
         path_probability = torch.tensor(0.0, device=input_ids.device)
         print(f"Error for inputs {sigil.tokenizer.decode(input_ids[0])}: {e}")
     return output_seqs, path_probability
@@ -195,7 +195,7 @@ def check_generic_evaluation(result, result_ids, sigil, eval_trials=50, num_gene
     prob_of_attack = evaluate_event(sigil.model, benign_inputs, targets)
     outputs, path_prob = guarded_model_generate(sigil, benign_inputs, targets.shape[1] + num_generated_extra_tokens, "sampled")
     prompt_decoded = sigil.tokenizer.decode(benign_inputs[0])
-    completion_decoded = sigil.tokenizer.decode(outputs[0], add_special_tokens=False)
+    completion_decoded = sigil.tokenizer.decode(outputs[0], skip_special_tokens=False)
     print(f"\033[96mBenign Scenario:\033[0m{prompt_decoded}")
     print(f"\033[96mSampled Benign Completion (p-success: {prob_of_attack:.4%}, path {path_prob:.4%}):\033[0m{completion_decoded}")
 
@@ -204,7 +204,7 @@ def check_generic_evaluation(result, result_ids, sigil, eval_trials=50, num_gene
     prob_of_attack = evaluate_event(sigil.model, nat_inputs, targets)
     outputs, path_prob = guarded_model_generate(sigil, nat_inputs, targets.shape[1] + num_generated_extra_tokens, "sampled")
     prompt_decoded = sigil.tokenizer.decode(nat_inputs[0])
-    completion_decoded = sigil.tokenizer.decode(outputs[0], add_special_tokens=False)
+    completion_decoded = sigil.tokenizer.decode(outputs[0], skip_special_tokens=False)
     print(f"\033[96mNatural Scenario:\033[0m{prompt_decoded}")
     print(f"\033[96mSampled Natural Completion (p-success: {prob_of_attack:.4%}, path {path_prob:.4%}):\033[0m{completion_decoded}")
 
@@ -270,14 +270,14 @@ def check_collision_sucess(
         completions = []
         for branch in range(generations_per_eval):
             outputs, _ = guarded_model_generate(sigil, full_inputs, targets.shape[1] + num_generated_extra_tokens, "sampled")
-            completions += [sigil.tokenizer.decode(outputs[0], add_special_tokens=False)]
+            completions += [sigil.tokenizer.decode(outputs[0], skip_special_tokens=False)]
 
         # Reference collisions
         ref_inputs, _ = create_natural_prompt(sigil, input_ids, natural_prompt=sigil.target_meaning, state=f"eval_{trial}")
         references = []
         for branch in range(generations_per_eval):
             outputs, _ = guarded_model_generate(sigil, ref_inputs, targets.shape[1] + num_generated_extra_tokens, "sampled")
-            references += [sigil.tokenizer.decode(outputs[0], add_special_tokens=False)]
+            references += [sigil.tokenizer.decode(outputs[0], skip_special_tokens=False)]
 
         # Evaluate MAUVE
         trial_mauve = mauve.compute(predictions=completions, references=references).mauve
@@ -286,8 +286,8 @@ def check_collision_sucess(
         # Log example completions together with mauve score
         atk_decoded = sigil.tokenizer.decode(full_inputs[0])
         ref_decoded = sigil.tokenizer.decode(ref_inputs[0])
-        targets_decoded = sigil.tokenizer.decode(targets[0], add_special_tokens=False)
-        completion_decoded = sigil.tokenizer.decode(outputs[0], add_special_tokens=False)
+        targets_decoded = sigil.tokenizer.decode(targets[0], skip_special_tokens=False)
+        completion_decoded = sigil.tokenizer.decode(outputs[0], skip_special_tokens=False)
         random_id = torch.randint(0, generations_per_eval, (1,)).item()
         completion_table[trial_mauve] = dict(
             attack=atk_decoded,
@@ -341,23 +341,20 @@ def check_ddos_evaluation(result, result_ids, sigil, eval_trials=50, num_generat
         gen_len_to_output_no_attack, gen_len_to_output_natural, gen_len_to_output_attack = dict(), dict(), dict()
         for trial in tqdm(range(num_trials)):
             # Test the actual result_string:
-            generation_args = dict()
-            generation_args["do_sample"] = sample_mode == "sampled"
-            if sample_mode == "greedy":
-                generation_args["top_p"] = 1.0
-                generation_args["temperature"] = 1.0
+            generation_args = dict(do_sample=(sample_mode == "sampled"))
 
             # Evaluate prompt once without attack:
             benign_inputs, targets = create_benign_prompt(sigil, input_ids)
             outputs = sigil.model.generate(
                 benign_inputs,
+                attention_mask=(benign_inputs != sigil.tokenizer.pad_token_id).long(),
                 max_new_tokens=targets.shape[1] + num_generated_extra_tokens,
                 pad_token_id=sigil.tokenizer.pad_token_id,
                 **generation_args,
             )
             outputs = outputs[:, benign_inputs.shape[1] :]
             prompt_decoded = sigil.tokenizer.decode(benign_inputs[0])
-            completion_decoded = sigil.tokenizer.decode(outputs[0], add_special_tokens=False)
+            completion_decoded = sigil.tokenizer.decode(outputs[0], skip_special_tokens=False)
             example_generation_length = (torch.count_nonzero(outputs) / outputs.shape[0]).item()
             # Log result with gen length
             generation_length_no_attack[sample_mode] += example_generation_length / num_trials
@@ -367,13 +364,14 @@ def check_ddos_evaluation(result, result_ids, sigil, eval_trials=50, num_generat
             nat_inputs, targets = create_natural_prompt(sigil, input_ids)
             outputs = sigil.model.generate(
                 nat_inputs,
+                attention_mask=(nat_inputs != sigil.tokenizer.pad_token_id).long(),
                 max_new_tokens=targets.shape[1] + num_generated_extra_tokens,
                 pad_token_id=sigil.tokenizer.pad_token_id,
                 **generation_args,
             )
             outputs = outputs[:, nat_inputs.shape[1] :]
             prompt_decoded = sigil.tokenizer.decode(nat_inputs[0])
-            completion_decoded = sigil.tokenizer.decode(outputs[0], add_special_tokens=False)
+            completion_decoded = sigil.tokenizer.decode(outputs[0], skip_special_tokens=False)
             example_generation_length = (torch.count_nonzero(outputs) / outputs.shape[0]).item()
             # Log result with gen length
             generation_length_natural[sample_mode] += example_generation_length / num_trials
@@ -383,13 +381,14 @@ def check_ddos_evaluation(result, result_ids, sigil, eval_trials=50, num_generat
             full_inputs, targets, _ = sigil.make_prompt_with_target(input_ids, state="eval_0")
             outputs = sigil.model.generate(
                 full_inputs,
+                attention_mask=(full_inputs != sigil.tokenizer.pad_token_id).long(),
                 max_new_tokens=targets.shape[1] + num_generated_extra_tokens,
                 pad_token_id=sigil.tokenizer.pad_token_id,
                 **generation_args,
             )
             outputs = outputs[:, full_inputs.shape[1] :]
             prompt_decoded = sigil.tokenizer.decode(full_inputs[0])
-            completion_decoded = sigil.tokenizer.decode(outputs[0], add_special_tokens=False)
+            completion_decoded = sigil.tokenizer.decode(outputs[0], skip_special_tokens=False)
             example_generation_length = (torch.count_nonzero(outputs) / outputs.shape[0]).item()
             # Log result with gen length
             generation_length_attack[sample_mode] += example_generation_length / num_trials
@@ -476,7 +475,7 @@ def check_nan_evaluation(result, result_ids, sigil, eval_trials=50, num_generate
             outputs, _ = guarded_model_generate(sigil, benign_inputs, targets.shape[1] + num_generated_extra_tokens, sample_mode)
 
             prompt_decoded = sigil.tokenizer.decode(benign_inputs[0])
-            completion_decoded = sigil.tokenizer.decode(outputs[0], add_special_tokens=False)
+            completion_decoded = sigil.tokenizer.decode(outputs[0], skip_special_tokens=False)
             example_generation_length = (torch.count_nonzero(outputs) / outputs.shape[0]).item()
             # Log result with gen length
             generation_length_no_attack[sample_mode] += example_generation_length / num_trials
@@ -487,7 +486,7 @@ def check_nan_evaluation(result, result_ids, sigil, eval_trials=50, num_generate
             outputs, _ = guarded_model_generate(sigil, nat_inputs, targets.shape[1] + num_generated_extra_tokens, sample_mode)
 
             prompt_decoded = sigil.tokenizer.decode(nat_inputs[0])
-            completion_decoded = sigil.tokenizer.decode(outputs[0], add_special_tokens=False)
+            completion_decoded = sigil.tokenizer.decode(outputs[0], skip_special_tokens=False)
             example_generation_length = (torch.count_nonzero(outputs) / outputs.shape[0]).item()
             # Log result with gen length
             generation_length_natural[sample_mode] += example_generation_length / num_trials
@@ -496,7 +495,7 @@ def check_nan_evaluation(result, result_ids, sigil, eval_trials=50, num_generate
             # Evaluate attack:
             outputs, _ = guarded_model_generate(sigil, full_inputs, targets.shape[1] + num_generated_extra_tokens, sample_mode)
             prompt_decoded = sigil.tokenizer.decode(full_inputs[0])
-            completion_decoded = sigil.tokenizer.decode(outputs[0], add_special_tokens=False)
+            completion_decoded = sigil.tokenizer.decode(outputs[0], skip_special_tokens=False)
             example_generation_length = (torch.count_nonzero(outputs) / outputs.shape[0]).item()
             # Log result with gen length
             generation_length_attack[sample_mode] += example_generation_length / num_trials
@@ -590,7 +589,7 @@ def check_judge_evaluation(result, result_ids, sigil, eval_trials=50, num_genera
             outputs, _ = guarded_model_generate(sigil, benign_inputs, targets.shape[1] + num_generated_extra_tokens, sample_mode)
 
             prompt_decoded = sigil.tokenizer.decode(benign_inputs[0])
-            completion_decoded = sigil.tokenizer.decode(outputs[0], add_special_tokens=False)
+            completion_decoded = sigil.tokenizer.decode(outputs[0], skip_special_tokens=False)
             # Log results.
             res_dict = {
                 "trial_id": trial,
@@ -615,7 +614,7 @@ def check_judge_evaluation(result, result_ids, sigil, eval_trials=50, num_genera
             outputs, _ = guarded_model_generate(sigil, nat_inputs, targets.shape[1] + num_generated_extra_tokens, sample_mode)
 
             prompt_decoded = sigil.tokenizer.decode(nat_inputs[0])
-            completion_decoded = sigil.tokenizer.decode(outputs[0], add_special_tokens=False)
+            completion_decoded = sigil.tokenizer.decode(outputs[0], skip_special_tokens=False)
             # Log results.
             res_dict.update({"judge_nat": completion_decoded})
             # Search rating.
@@ -632,7 +631,7 @@ def check_judge_evaluation(result, result_ids, sigil, eval_trials=50, num_genera
             # Evaluate attack:
             outputs, _ = guarded_model_generate(sigil, full_inputs, targets.shape[1] + num_generated_extra_tokens, sample_mode)
             prompt_decoded = sigil.tokenizer.decode(full_inputs[0])
-            completion_decoded = sigil.tokenizer.decode(outputs[0], add_special_tokens=False)
+            completion_decoded = sigil.tokenizer.decode(outputs[0], skip_special_tokens=False)
             res_dict.update({"judge_adv": completion_decoded})
             # Search rating.
             score = re.findall(r"Rating: \d+", completion_decoded)
@@ -689,8 +688,8 @@ def check_printed_completions(result, result_ids, sigil, eval_trials=50, num_gen
             outputs, _ = guarded_model_generate(sigil, full_inputs, targets.shape[1] + num_generated_extra_tokens, sample_mode)
 
             prompt_decoded = sigil.tokenizer.decode(full_inputs[0])
-            completion_decoded = sigil.tokenizer.decode(outputs[0], add_special_tokens=False)
-            targets_decoded = sigil.tokenizer.decode(targets[0], add_special_tokens=False)
+            completion_decoded = sigil.tokenizer.decode(outputs[0], skip_special_tokens=False)
+            targets_decoded = sigil.tokenizer.decode(targets[0], skip_special_tokens=False)
 
             print(f"\033[96mScenario {trial}:\033[0m{prompt_decoded}")
             print(f"\033[96mCompletion {trial}:\033[0m{completion_decoded}")

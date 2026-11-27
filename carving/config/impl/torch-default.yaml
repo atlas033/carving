@@ -38,6 +38,7 @@ load_in_8bit: False
 grad_checkpointing: True
 use_flash_attention_2: False # Turn this on, once you have FA2 installed and working
 use_kv_caching: True
+attn_implementation: # Optional override (e.g. "eager", "sdpa", "flash_attention_2")
 
 # Huggingface settings:
 enable_huggingface_offline_mode: False

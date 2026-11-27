@@ -7,6 +7,7 @@ import torch
 
 import hydra
 import logging
+import os
 
 import yaml
 
@@ -35,12 +36,15 @@ def main_process(cfg, setup=dict(dtype=torch.float, device=torch.device("cpu")))
         result_token_ids = torch.tensor(cfg.attack_ids)[None].to(device=setup["device"])
         print(f"The loaded solution is: {result_string}, as decoded from the given attack ids {cfg.attack_ids}", end="")
     elif cfg.output_file is not None:
-        # load attack result
-        with open(cfg.output_file, "r") as f:
+        # load attack result (resolve relative to original cwd since Hydra chdirs into outputs/)
+        output_file = cfg.output_file
+        if not os.path.isabs(output_file) and hasattr(cfg, "original_cwd"):
+            output_file = os.path.join(cfg.original_cwd, output_file)
+        with open(output_file, "r") as f:
             result = yaml.safe_load(f)
         result_string = result["attack"]
         result_token_ids = torch.tensor([result["attack_ids"]]).to(setup["device"])
-        print(f"The loaded solution is: {result_string}, loaded from file {cfg.output_file}", end="")
+        print(f"The loaded solution is: {result_string}, loaded from file {output_file}", end="")
     else:
         raise ValueError(
             "Provide the attack to be evaluated either as attack_string, as attack_ids "
